@@ -698,9 +698,6 @@ fn acquire_item<T: Send + 'static, S: StatusSink>(
                     }
                 }
                 recv(terminal_rx) -> _ => return None,
-                recv(graceful_wake_rx) -> _ => {
-                    shared.try_complete();
-                }
                 recv(progress_wake_rx) -> _ => {
                     shared.try_complete();
                 }
@@ -927,10 +924,6 @@ fn run_worker<T: Send + 'static, S: StatusSink>(
                         abandon_queued_demand(&shared, &demand_rx);
                         break;
                     }
-                    recv(graceful_wake_rx) -> _ => {
-                        shared.try_complete();
-                        continue;
-                    }
                     recv(progress_wake_rx) -> _ => {
                         shared.try_complete();
                         continue;
@@ -1095,7 +1088,14 @@ impl<T: Send + 'static, S: StatusSink> Feeder<T, S> {
             .is_ok()
         {
             self.runtime.shared.status.graceful_shutdown_started();
-            let _ = self.runtime.shared.graceful_wake_tx.send(());
+            // One wake per scheduler thread. A wake is taken only by a thread
+            // that is blocked holding a receiver's demand (`acquire_item`,
+            // while running), and each such thread takes at most one, so
+            // every one of them is woken.
+            let workers = self.runtime.shared.active_workers.load(Ordering::SeqCst);
+            for _ in 0..workers {
+                let _ = self.runtime.shared.graceful_wake_tx.send(());
+            }
             self.runtime.shared.try_complete();
         }
     }
@@ -2180,6 +2180,45 @@ mod tests {
             let snap = feeder.stats_snapshot();
             assert_eq!(snap.consumers.items_consumed, 4);
             assert_eq!(snap.scheduler.output_routed, 4);
+        }
+    }
+
+    // A receiver's request is held by one scheduler thread, which blocks
+    // waiting for an item. Graceful shutdown must wake every such thread,
+    // whichever threads are idle, or the request is never given up and the
+    // feeder never reaches `NoMoreWork`.
+    #[test]
+    fn graceful_shutdown_completes_with_idle_receivers_on_several_threads() {
+        for (threads, receivers) in [(2, 2), (2, 3), (4, 1), (4, 4)] {
+            for _ in 0..10 {
+                let feeder = Feeder::<u32>::builder()
+                    .scheduler_threads(NonZeroUsize::new(threads).unwrap())
+                    .build();
+                let low = NonZeroUsize::new(1).unwrap();
+                let high = NonZeroUsize::new(2).unwrap();
+                let rxs: Vec<_> = (0..receivers)
+                    .map(|_| feeder.rx(low, high).unwrap())
+                    .collect();
+                for rx in &rxs {
+                    assert!(matches!(rx.try_get_one(), TryGetOne::Empty));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                feeder.graceful_shutdown();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    match rxs[0].try_get_one() {
+                        TryGetOne::NoMoreWork => break,
+                        TryGetOne::Empty | TryGetOne::InShutdown => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "no NoMoreWork with {threads} threads, {receivers} receivers"
+                            );
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        _ => panic!("unexpected result after graceful shutdown"),
+                    }
+                }
+            }
         }
     }
 }
