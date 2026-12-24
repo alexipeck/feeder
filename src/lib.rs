@@ -268,7 +268,6 @@ struct Shared<T: Send + 'static, S: StatusSink> {
     active_workers: AtomicUsize,
     cancelled_emitted: AtomicBool,
     no_more_work_emitted: AtomicBool,
-    shutdown_consumers_unstuck: AtomicBool,
     status: S,
     #[cfg(feature = "perf-stats")]
     scheduler_stats: Arc<stats::SchedulerStats>,
@@ -323,7 +322,6 @@ fn build_feeder<T: Send + 'static, S: StatusSink>(
         active_workers: AtomicUsize::new(worker_count),
         cancelled_emitted: AtomicBool::new(false),
         no_more_work_emitted: AtomicBool::new(false),
-        shutdown_consumers_unstuck: AtomicBool::new(false),
         status: status.clone(),
         #[cfg(feature = "perf-stats")]
         scheduler_stats: Arc::clone(&scheduler_stats),
@@ -393,7 +391,7 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
             return true;
         }
         receiver.outstanding.fetch_add(count, Ordering::AcqRel);
-        self.demand_pending.fetch_add(count, Ordering::AcqRel);
+        self.demand_pending.fetch_add(count, Ordering::SeqCst);
         #[cfg(feature = "perf-stats")]
         {
             self.scheduler_stats
@@ -410,7 +408,7 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
             Ok(()) => true,
             Err(_) => {
                 receiver.outstanding.fetch_sub(count, Ordering::AcqRel);
-                self.demand_pending.fetch_sub(count, Ordering::AcqRel);
+                self.demand_pending.fetch_sub(count, Ordering::SeqCst);
                 false
             }
         }
@@ -421,11 +419,12 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
             return;
         }
         receiver.outstanding.fetch_sub(count, Ordering::AcqRel);
-        self.demand_pending.fetch_sub(count, Ordering::AcqRel);
+        self.demand_pending.fetch_sub(count, Ordering::SeqCst);
         #[cfg(feature = "perf-stats")]
         self.scheduler_stats
             .demand_abandoned
             .fetch_add(count as u64, Ordering::Relaxed);
+        self.try_complete();
     }
 
     fn enqueue_recovered(&self, item: T) {
@@ -433,18 +432,39 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
         if state == CANCELLED || state == NO_MORE_WORK {
             return;
         }
-        self.recovered_pending.fetch_add(1, Ordering::AcqRel);
+        self.recovered_pending.fetch_add(1, Ordering::SeqCst);
         #[cfg(feature = "perf-stats")]
         self.scheduler_stats
             .recovered_enqueued
             .fetch_add(1, Ordering::Relaxed);
         match self.recovered_tx.send(item) {
             Ok(()) => {
+                self.request_for_recovered();
                 self.signal_progress();
             }
             Err(_) => {
-                self.recovered_pending.fetch_sub(1, Ordering::AcqRel);
+                self.recovered_pending.fetch_sub(1, Ordering::SeqCst);
             }
+        }
+    }
+
+    /// During a graceful shutdown the readers' requests are given up as soon
+    /// as nothing is left to hand out, and a reader asks again only when it
+    /// takes an item. So an item that comes back from a reader that left
+    /// has to be asked for on behalf of one that is still there.
+    fn request_for_recovered(&self) {
+        if lifecycle(self) != SHUTTING_DOWN {
+            return;
+        }
+        let reader = {
+            let registry = self.registry.lock().unwrap();
+            registry
+                .values()
+                .find(|handle| !handle.closing.load(Ordering::SeqCst))
+                .cloned()
+        };
+        if let Some(reader) = reader {
+            self.reserve_demand(&reader, 1);
         }
     }
 
@@ -461,38 +481,6 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
         let _ = handle.data_tx.lock().unwrap().take();
     }
 
-    fn unstick_shutdown_consumers(&self) {
-        if lifecycle(self) != SHUTTING_DOWN {
-            return;
-        }
-        if self.shutdown_consumers_unstuck.load(Ordering::Acquire) {
-            return;
-        }
-        if self.ingress_pending.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        if self.recovered_pending.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        if self.active_worker_items.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        if self
-            .shutdown_consumers_unstuck
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-        let registry = self.registry.lock().unwrap();
-        if registry.len() <= 8 {
-            return;
-        }
-        for handle in registry.values() {
-            self.disconnect_receiver(handle);
-        }
-    }
-
     fn mark_all_receivers_closing(&self) {
         let mut registry = self.registry.lock().unwrap();
         for handle in registry.values() {
@@ -505,25 +493,22 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
         if lifecycle(self) != SHUTTING_DOWN {
             return;
         }
-        if self.ingress_pending.load(Ordering::Acquire) != 0 {
+        if self.ingress_pending.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if self.recovered_pending.load(Ordering::Acquire) != 0 {
+        if self.recovered_pending.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if self.active_worker_items.load(Ordering::Acquire) != 0 {
+        if self.active_worker_items.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if self.delivered_inflight.load(Ordering::Acquire) != 0 {
+        if self.delivered_inflight.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if self.demand_pending.load(Ordering::Acquire) != 0 {
-            self.unstick_shutdown_consumers();
-            if self.demand_pending.load(Ordering::Acquire) != 0 {
-                return;
-            }
+        if self.demand_pending.load(Ordering::SeqCst) != 0 {
+            return;
         }
-        if self.active_producer_sends.load(Ordering::Acquire) != 0 {
+        if self.active_producer_sends.load(Ordering::SeqCst) != 0 {
             return;
         }
         if self
@@ -588,9 +573,9 @@ fn worker_shutting_down<T: Send + 'static, S: StatusSink>(shared: &Shared<T, S>)
 }
 
 fn shutdown_idle<T: Send + 'static, S: StatusSink>(shared: &Shared<T, S>) -> bool {
-    shared.ingress_pending.load(Ordering::Acquire) == 0
-        && shared.recovered_pending.load(Ordering::Acquire) == 0
-        && shared.active_worker_items.load(Ordering::Acquire) == 0
+    shared.ingress_pending.load(Ordering::SeqCst) == 0
+        && shared.recovered_pending.load(Ordering::SeqCst) == 0
+        && shared.active_worker_items.load(Ordering::SeqCst) == 0
 }
 
 fn try_acquire_item<T: Send + 'static, S: StatusSink>(
@@ -607,8 +592,8 @@ fn try_acquire_item<T: Send + 'static, S: StatusSink>(
     }
     match recovered_rx.try_recv() {
         Ok(item) => {
-            shared.recovered_pending.fetch_sub(1, Ordering::AcqRel);
-            shared.active_worker_items.fetch_add(1, Ordering::AcqRel);
+            shared.active_worker_items.fetch_add(1, Ordering::SeqCst);
+            shared.recovered_pending.fetch_sub(1, Ordering::SeqCst);
             #[cfg(feature = "perf-stats")]
             shared
                 .scheduler_stats
@@ -621,8 +606,8 @@ fn try_acquire_item<T: Send + 'static, S: StatusSink>(
     }
     match ingress_rx.try_recv() {
         Ok(item) => {
-            shared.ingress_pending.fetch_sub(1, Ordering::AcqRel);
-            shared.active_worker_items.fetch_add(1, Ordering::AcqRel);
+            shared.active_worker_items.fetch_add(1, Ordering::SeqCst);
+            shared.ingress_pending.fetch_sub(1, Ordering::SeqCst);
             #[cfg(feature = "perf-stats")]
             shared
                 .scheduler_stats
@@ -664,32 +649,15 @@ fn acquire_item<T: Send + 'static, S: StatusSink>(
             if shutdown_idle(shared) {
                 return None;
             }
-            if shared.ingress_pending.load(Ordering::Acquire) == 0
-                && shared.recovered_pending.load(Ordering::Acquire) == 0
-            {
-                return None;
-            }
-            if shared.ingress_pending.load(Ordering::Acquire) > 0 {
-                loop {
-                    match ingress_rx.try_recv() {
-                        Ok(item) => {
-                            shared.ingress_pending.fetch_sub(1, Ordering::AcqRel);
-                            if !worker_cancelled(shared) {
-                                shared.enqueue_recovered(item);
-                            }
-                        }
-                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                    }
-                }
-                shared.try_complete();
-                return None;
-            }
+            // Something is still on its way: the last items sent, or one
+            // that another thread holds and may have to put back. Keep the
+            // request for it, or nobody might ask for it again.
             crossbeam_channel::select! {
                 recv(recovered_rx) -> msg => {
                     match msg {
                         Ok(item) => {
-                            shared.recovered_pending.fetch_sub(1, Ordering::AcqRel);
-                            shared.active_worker_items.fetch_add(1, Ordering::AcqRel);
+                            shared.active_worker_items.fetch_add(1, Ordering::SeqCst);
+                            shared.recovered_pending.fetch_sub(1, Ordering::SeqCst);
                             #[cfg(feature = "perf-stats")]
                             shared.scheduler_stats.recovered_routed.fetch_add(1, Ordering::Relaxed);
                             return Some(item);
@@ -709,8 +677,8 @@ fn acquire_item<T: Send + 'static, S: StatusSink>(
             recv(recovered_rx) -> msg => {
                 match msg {
                     Ok(item) => {
-                        shared.recovered_pending.fetch_sub(1, Ordering::AcqRel);
-                        shared.active_worker_items.fetch_add(1, Ordering::AcqRel);
+                        shared.active_worker_items.fetch_add(1, Ordering::SeqCst);
+                        shared.recovered_pending.fetch_sub(1, Ordering::SeqCst);
                         #[cfg(feature = "perf-stats")]
                         shared.scheduler_stats.recovered_routed.fetch_add(1, Ordering::Relaxed);
                         return Some(item);
@@ -721,8 +689,8 @@ fn acquire_item<T: Send + 'static, S: StatusSink>(
             recv(ingress_rx) -> msg => {
                 match msg {
                     Ok(item) => {
-                        shared.ingress_pending.fetch_sub(1, Ordering::AcqRel);
-                        shared.active_worker_items.fetch_add(1, Ordering::AcqRel);
+                        shared.active_worker_items.fetch_add(1, Ordering::SeqCst);
+                        shared.ingress_pending.fetch_sub(1, Ordering::SeqCst);
                         #[cfg(feature = "perf-stats")]
                         shared.scheduler_stats.ingress_consumed.fetch_add(1, Ordering::Relaxed);
                         return Some(item);
@@ -747,10 +715,10 @@ fn commit_fulfillment<T: Send + 'static, S: StatusSink>(shared: &Shared<T, S>, f
     }
     shared
         .demand_pending
-        .fetch_sub(fulfilled, Ordering::AcqRel);
+        .fetch_sub(fulfilled, Ordering::SeqCst);
     shared
         .active_worker_items
-        .fetch_sub(fulfilled, Ordering::AcqRel);
+        .fetch_sub(fulfilled, Ordering::SeqCst);
     #[cfg(feature = "perf-stats")]
     {
         shared
@@ -774,41 +742,38 @@ fn send_fulfillment_burst<T: Send + 'static, S: StatusSink>(
     remaining: &mut usize,
 ) -> usize {
     if receiver.closing.load(Ordering::SeqCst) {
-        shared.active_worker_items.fetch_sub(1, Ordering::AcqRel);
-        let unsatisfied = *remaining;
-        shared.abandon_demand(receiver, unsatisfied);
         if !worker_cancelled(shared) {
             shared.enqueue_recovered(item);
         }
+        shared.active_worker_items.fetch_sub(1, Ordering::SeqCst);
+        shared.abandon_demand(receiver, *remaining);
         *remaining = 0;
         return 0;
     }
     receiver.active_sends.fetch_add(1, Ordering::AcqRel);
     if receiver.closing.load(Ordering::SeqCst) {
         receiver.active_sends.fetch_sub(1, Ordering::AcqRel);
-        shared.active_worker_items.fetch_sub(1, Ordering::AcqRel);
-        let unsatisfied = *remaining;
-        shared.abandon_demand(receiver, unsatisfied);
         if !worker_cancelled(shared) {
             shared.enqueue_recovered(item);
         }
+        shared.active_worker_items.fetch_sub(1, Ordering::SeqCst);
+        shared.abandon_demand(receiver, *remaining);
         *remaining = 0;
         return 0;
     }
 
     let mut fulfilled = 0usize;
     loop {
-        shared.delivered_inflight.fetch_add(1, Ordering::AcqRel);
+        shared.delivered_inflight.fetch_add(1, Ordering::SeqCst);
         let guard = receiver.data_tx.lock().unwrap();
         let Some(tx) = guard.as_ref() else {
             drop(guard);
-            shared.delivered_inflight.fetch_sub(1, Ordering::AcqRel);
-            shared.active_worker_items.fetch_sub(1, Ordering::AcqRel);
-            let unsatisfied = *remaining;
-            shared.abandon_demand(receiver, unsatisfied);
             if !worker_cancelled(shared) {
                 shared.enqueue_recovered(item);
             }
+            shared.delivered_inflight.fetch_sub(1, Ordering::SeqCst);
+            shared.active_worker_items.fetch_sub(1, Ordering::SeqCst);
+            shared.abandon_demand(receiver, *remaining);
             *remaining = 0;
             break;
         };
@@ -828,13 +793,13 @@ fn send_fulfillment_burst<T: Send + 'static, S: StatusSink>(
             }
             Err(e) => {
                 drop(guard);
-                shared.delivered_inflight.fetch_sub(1, Ordering::AcqRel);
-                shared.active_worker_items.fetch_sub(1, Ordering::AcqRel);
-                shared.abandon_demand(receiver, 1);
-                *remaining -= 1;
                 if !worker_cancelled(shared) {
                     shared.enqueue_recovered(e.into_inner());
                 }
+                shared.delivered_inflight.fetch_sub(1, Ordering::SeqCst);
+                shared.active_worker_items.fetch_sub(1, Ordering::SeqCst);
+                shared.abandon_demand(receiver, 1);
+                *remaining -= 1;
                 break;
             }
         }
@@ -1077,7 +1042,7 @@ impl<T: Send + 'static, S: StatusSink> Feeder<T, S> {
             self.runtime
                 .shared
                 .active_producer_sends
-                .load(Ordering::Acquire)
+                .load(Ordering::SeqCst)
                 == 0
         });
         if self
@@ -1129,13 +1094,13 @@ impl<T: Send + 'static, S: StatusSink> FeederTx<T, S> {
         if state != RUNNING || !shared.accepting_ingress.load(Ordering::SeqCst) {
             return Err(send_error_for_state(state, item, shared));
         }
-        shared.active_producer_sends.fetch_add(1, Ordering::AcqRel);
+        shared.active_producer_sends.fetch_add(1, Ordering::SeqCst);
         let state = lifecycle(shared);
         if state != RUNNING || !shared.accepting_ingress.load(Ordering::SeqCst) {
-            shared.active_producer_sends.fetch_sub(1, Ordering::AcqRel);
+            shared.active_producer_sends.fetch_sub(1, Ordering::SeqCst);
             return Err(send_error_for_state(state, item, shared));
         }
-        shared.ingress_pending.fetch_add(1, Ordering::AcqRel);
+        shared.ingress_pending.fetch_add(1, Ordering::SeqCst);
         #[cfg(feature = "perf-stats")]
         shared
             .scheduler_stats
@@ -1143,13 +1108,13 @@ impl<T: Send + 'static, S: StatusSink> FeederTx<T, S> {
             .fetch_add(1, Ordering::Relaxed);
         match shared.ingress_tx.send(item) {
             Ok(()) => {
-                shared.active_producer_sends.fetch_sub(1, Ordering::AcqRel);
+                shared.active_producer_sends.fetch_sub(1, Ordering::SeqCst);
                 Ok(())
             }
             Err(e) => {
                 let unsent = e.into_inner();
-                shared.ingress_pending.fetch_sub(1, Ordering::AcqRel);
-                shared.active_producer_sends.fetch_sub(1, Ordering::AcqRel);
+                shared.ingress_pending.fetch_sub(1, Ordering::SeqCst);
+                shared.active_producer_sends.fetch_sub(1, Ordering::SeqCst);
                 Err(SendError::SchedulerStopped(unsent))
             }
         }
@@ -1164,17 +1129,17 @@ impl<T: Send + 'static, S: StatusSink> FeederTx<T, S> {
         if state != RUNNING || !shared.accepting_ingress.load(Ordering::SeqCst) {
             return Err(send_batch_error_for_state(state, items, shared));
         }
-        shared.active_producer_sends.fetch_add(1, Ordering::AcqRel);
+        shared.active_producer_sends.fetch_add(1, Ordering::SeqCst);
         let state = lifecycle(shared);
         if state != RUNNING || !shared.accepting_ingress.load(Ordering::SeqCst) {
-            shared.active_producer_sends.fetch_sub(1, Ordering::AcqRel);
+            shared.active_producer_sends.fetch_sub(1, Ordering::SeqCst);
             return Err(send_batch_error_for_state(state, items, shared));
         }
 
         let item_count = items.len();
         shared
             .ingress_pending
-            .fetch_add(item_count, Ordering::AcqRel);
+            .fetch_add(item_count, Ordering::SeqCst);
         #[cfg(feature = "perf-stats")]
         shared
             .scheduler_stats
@@ -1190,13 +1155,13 @@ impl<T: Send + 'static, S: StatusSink> FeederTx<T, S> {
                 let unsent_count = unsent.len();
                 shared
                     .ingress_pending
-                    .fetch_sub(unsent_count, Ordering::AcqRel);
-                shared.active_producer_sends.fetch_sub(1, Ordering::AcqRel);
+                    .fetch_sub(unsent_count, Ordering::SeqCst);
+                shared.active_producer_sends.fetch_sub(1, Ordering::SeqCst);
                 return Err(SendBatchError::SchedulerStopped(unsent));
             }
         }
 
-        shared.active_producer_sends.fetch_sub(1, Ordering::AcqRel);
+        shared.active_producer_sends.fetch_sub(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -1343,7 +1308,7 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
     fn finish_consume_count(&self, requested: usize, consumed: usize) {
         self.shared
             .delivered_inflight
-            .fetch_sub(consumed, Ordering::AcqRel);
+            .fetch_sub(consumed, Ordering::SeqCst);
         if let Some(handle) = self.handle.upgrade() {
             handle.outstanding.fetch_sub(consumed, Ordering::AcqRel);
         }
@@ -1364,14 +1329,6 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
     }
 
     fn maybe_request_refill(&self) {
-        if lifecycle(&self.shared) == SHUTTING_DOWN
-            && self
-                .shared
-                .shutdown_consumers_unstuck
-                .load(Ordering::Acquire)
-        {
-            return;
-        }
         let Some(handle) = self.handle.upgrade() else {
             return;
         };
@@ -1473,13 +1430,13 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
         let mut recovered = 0usize;
         if let Some(data_rx) = data_rx {
             for item in data_rx.try_iter() {
+                if lifecycle(&self.shared) != CANCELLED {
+                    self.shared.enqueue_recovered(item);
+                }
                 self.shared
                     .delivered_inflight
                     .fetch_sub(1, Ordering::SeqCst);
                 handle.outstanding.fetch_sub(1, Ordering::AcqRel);
-                if lifecycle(&self.shared) != CANCELLED {
-                    self.shared.enqueue_recovered(item);
-                }
                 recovered += 1;
             }
         }

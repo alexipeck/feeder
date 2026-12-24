@@ -1,0 +1,98 @@
+//! A graceful shutdown ends, and hands out every item, whatever moment it
+//! falls on. The moments that went wrong are a few instructions wide, so
+//! each case shuts down as many feeders as it can for a few seconds, on more
+//! threads than there are cores.
+
+use feeder::{Feeder, FeederRx, TryGetOne};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+fn nz(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap()
+}
+
+/// Reads until the feeder says that nothing more comes, or until `leave_after`
+/// items, and then drops the reader with whatever it was handed. Returns the
+/// items it took, or `None` if the end never came.
+fn read(rx: FeederRx<u32>, leave_after: Option<u32>) -> Option<u32> {
+    let mut taken = 0;
+    let mut last = Instant::now();
+    loop {
+        if leave_after == Some(taken) {
+            return Some(taken);
+        }
+        match rx.try_get_one() {
+            TryGetOne::Item(_) => {
+                taken += 1;
+                last = Instant::now();
+            }
+            TryGetOne::NoMoreWork | TryGetOne::Cancelled => return Some(taken),
+            TryGetOne::Empty | TryGetOne::InShutdown => {
+                if last.elapsed() > Duration::from_secs(10) {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+fn shut_down_often(threads: usize, readers: usize, items: u32, leave_after: Option<u32>) {
+    let runs = AtomicUsize::new(0);
+    let until = Instant::now() + Duration::from_secs(4);
+    let one_run = || {
+        let feeder = Feeder::<u32>::builder().scheduler_threads(nz(threads)).build();
+        let readers: Vec<_> = (0..readers)
+            .map(|k| {
+                let rx = feeder.rx(nz(8), nz(64)).unwrap();
+                let leave_after = leave_after.filter(|_| k == 0);
+                std::thread::spawn(move || read(rx, leave_after))
+            })
+            .collect();
+        let tx = feeder.tx().unwrap();
+        for i in 0..items {
+            tx.send(i).unwrap();
+            if i % 7 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        feeder.graceful_shutdown();
+        let taken: Vec<_> = readers.into_iter().map(|reader| reader.join().unwrap()).collect();
+        let run = runs.fetch_add(1, Ordering::Relaxed);
+        assert!(taken.iter().all(Option::is_some), "run {run} never ended: {taken:?}");
+        assert_eq!(taken.iter().flatten().sum::<u32>(), items, "run {run} lost items: {taken:?}");
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                while Instant::now() < until {
+                    one_run();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn the_last_items_reach_the_only_reader() {
+    // Few items, so that many shutdowns fall on the arrival of the last one.
+    shut_down_often(1, 1, 1, None);
+    shut_down_often(1, 1, 20, None);
+}
+
+#[test]
+fn several_readers_share_the_last_items() {
+    shut_down_often(2, 3, 20, None);
+}
+
+#[test]
+fn many_readers_share_the_last_items() {
+    shut_down_often(4, 12, 20, None);
+}
+
+#[test]
+fn items_of_a_reader_that_leaves_go_to_the_others() {
+    shut_down_often(1, 2, 100, Some(3));
+    shut_down_often(4, 4, 300, Some(3));
+}
