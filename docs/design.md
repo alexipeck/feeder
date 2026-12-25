@@ -20,7 +20,7 @@ A new sender goes to the lane with the fewest senders. A lane is two queues with
 
 ## Buffers
 
-A reader that holds fewer than `low` items fetches from the lanes, beginning behind the one it fetched from last. From each it takes what waits there divided by the number of readers, rounded up, and never holds more than `high` this way. Taking everything would leave the others to come to it for their part.
+A reader that holds fewer than `low` items fetches from the lanes, beginning behind the one it fetched from last. From each it takes what waits there divided by the number of readers, rounded up, until it holds `low`, or as many as it was asked for. It never holds more than `high` this way. Taking everything would leave the others to come to it for their part.
 
 A reader that finds the lanes empty takes half of what another one holds. This is why an item cannot be stuck behind a reader that is busy for long.
 
@@ -28,11 +28,17 @@ What a reader that leaves had fetched goes to `returned`, a lane that is looked 
 
 ## Sleeping
 
-A reader with nothing to do looks again for a short while, and then sleeps. What must never happen is that it sleeps while an item waits. It counts itself as idle first, and then looks once more, under the lock of every place an item can be. Whoever puts an item somewhere looks at the idle count while holding the lock of that place. One of the two comes second on that lock and sees what the other did. A sender therefore writes nothing shared while nobody sleeps.
+A reader with nothing to do looks again for a short while, and then sleeps. What must never happen is that it sleeps while an item waits. It counts itself as idle first, and then looks once more, under the lock of every place an item can be. Whoever puts an item somewhere looks at the idle count while holding the lock of that place. One of the two comes second on that lock and sees what the other did.
+
+So every item that waits beside a sleeper has brought a wake of its own, and no wake may go to waste. A reader that is woken and then leaves empty-handed, because it was cancelled or its time was up, wakes another. One that takes over several items wakes as many others as there are items left, since those that looked while the items were in neither buffer have not seen them. A sender therefore writes nothing shared while nobody sleeps.
 
 ## The end
 
 After `graceful_shutdown` the lanes refuse items, so the number sent is final. Each reader counts what it handed out. These counts only grow, so a sum of them may lag behind but is never too high: when it equals the number sent, every item has been handed out, wherever items were being moved meanwhile. Only then are readers told `NoMoreWork`. Until then an idle reader waits, because one that leaves may still give items back.
+
+## Memory
+
+A queue or buffer that has grown past a quarter of a megabyte is given back as soon as it is empty. Smaller ones are kept and used again.
 
 ## Checks
 

@@ -25,7 +25,7 @@ pub enum StatusEvent {
     /// A reader was made.
     ReceiverRegistered { receiver_id: ReceiverId },
     /// A reader left. The `recovered` items it had fetched and not handed out
-    /// go to the other readers.
+    /// go to the other readers, or are dropped if the feeder was cancelled.
     ReceiverDropped {
         receiver_id: ReceiverId,
         recovered: usize,
@@ -50,7 +50,9 @@ pub enum StatusEvent {
 /// Where a feeder reports what happens to it.
 ///
 /// The methods are called on whichever thread caused the event, with none of
-/// the feeder's locks held.
+/// the feeder's locks held. They should not panic: the feeder stays sound, but
+/// the panic reaches whoever made the call, and an item that the call was to
+/// return is lost.
 pub trait StatusSink: Clone + Send + Sync + 'static {
     /// See [`StatusEvent::ReceiverRegistered`].
     fn receiver_registered(&self, _receiver_id: ReceiverId) {}

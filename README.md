@@ -45,6 +45,9 @@ assert_eq!(total, 499_500);
 ## What to know before you use it
 
 - **No bound.** A sender never waits, so senders that are faster than the readers for long fill the memory.
+- **No readers.** Sends still succeed, and the items wait for the next reader. A graceful shutdown ends once somebody has read them.
+- **The marks.** They cost nothing to set higher, and a `high` of a few items makes every reader come back to the shared queues all the time: with 1 and 2, four senders and four readers took three times as long as with 16 and 64. Items a reader holds are not stuck, so 16 and 64 are a good start.
+- **Large items.** An item is moved three times on its way. Send items of several kilobytes in a `Box`: with 4 KiB items Feeder took about twice as long as `crossbeam-channel`.
 - **Order.** Each sender's items are fetched in the order they were sent, and one sender with one reader gets plain first in, first out. Between senders there is no order, not even if one sent before the other; `FeederBuilder::lanes(1)` brings that back for a slower queue. With several readers, items are of course finished in any order.
 - **One item at a time through an idle queue** (a ping-pong) takes longer than in the fastest channels: see below.
 - **`T: Send + 'static`.**

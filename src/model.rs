@@ -8,6 +8,7 @@
 //! ```
 
 use crate::{Feeder, FeederRx, FeederTx, GetError};
+use loom::sync::Arc;
 use loom::thread;
 use std::num::NonZeroUsize;
 
@@ -151,5 +152,22 @@ fn a_cancel_ends_a_waiting_reader() {
         let reader = thread::spawn(move || rx.get_one());
         feeder.cancel();
         assert_eq!(reader.join().unwrap(), Err(GetError::Cancelled));
+    });
+}
+
+#[test]
+fn a_reader_that_was_cancelled_passes_its_wake_on() {
+    model(|| {
+        let feeder = feeder(1);
+        let (tx, shared, other) = (tx(&feeder), Arc::new(rx(&feeder)), rx(&feeder));
+        let waiting = Arc::clone(&shared);
+        let cancelled = thread::spawn(move || drop(waiting.get_one()));
+        let reader = thread::spawn(move || (other.get_one(), other));
+        shared.cancel();
+        tx.send(1).unwrap();
+        // Only one of the two is still there to take it.
+        assert_eq!(reader.join().unwrap().0, Ok(1));
+        cancelled.join().unwrap();
+        drop((feeder, tx, shared));
     });
 }

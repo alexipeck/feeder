@@ -27,8 +27,17 @@ pub(crate) const SHUTTING_DOWN: u8 = 1;
 pub(crate) const CANCELLED: u8 = 2;
 pub(crate) const NO_MORE_WORK: u8 = 3;
 
-/// Storage larger than this is given back once a burst has been read.
-const KEEP_CAPACITY: usize = 4096;
+/// Storage for more items than this is given back once a burst has been read:
+/// a quarter of a megabyte for each queue.
+const fn keep_capacity<T>() -> usize {
+    let size = if size_of::<T>() == 0 {
+        1
+    } else {
+        size_of::<T>()
+    };
+    let items = (256 << 10) / size;
+    if items < 8 { 8 } else { items }
+}
 
 /// A queue in two halves, so that readers rarely get in a sender's way.
 ///
@@ -77,7 +86,9 @@ impl<T> Lane<T> {
 
     #[inline]
     fn seems_empty(&self) -> bool {
-        self.front.len.load(Ordering::Acquire) == 0 && self.back.len.load(Ordering::Acquire) == 0
+        // In this order: a reader that swaps the two writes the front's length
+        // first, so items on their way from one to the other are seen in one.
+        self.back.len.load(Ordering::Acquire) == 0 && self.front.len.load(Ordering::Acquire) == 0
     }
 
     /// Adds what `add` puts in, unless the lane is sealed. Returns whether a
@@ -297,8 +308,9 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
         out: &mut impl FnMut(T),
         look: Look,
     ) -> Result<usize, Nothing> {
-        if buffer.items.len() < reader.low.max(max.min(reader.high)) {
-            self.fetch(reader, &mut buffer, look);
+        let want = reader.low.max(max.min(reader.high));
+        if buffer.items.len() < want {
+            self.fetch(reader, &mut buffer, want, look);
         }
         let count = buffer.items.len().min(max);
         if count == 0 {
@@ -314,6 +326,9 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
             // `out` is one of ours and only moves the item.
             out(buffer.items.pop_front().expect("counted above"));
         }
+        if left == 0 && buffer.items.capacity() > keep_capacity::<T>() {
+            buffer.items = VecDeque::new();
+        }
         // Under the lock: `graceful_shutdown` changes the state and then takes
         // every buffer's lock once, so either it sees `taken` or this sees the
         // shutdown.
@@ -325,8 +340,9 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
         Ok(count)
     }
 
-    /// Tops the buffer up from what was returned and from the lanes.
-    fn fetch(&self, reader: &Reader<T>, buffer: &mut Buffer<T>, look: Look) {
+    /// Tops the buffer up from what was returned and from the lanes, until it
+    /// has `want` items or every place was visited.
+    fn fetch(&self, reader: &Reader<T>, buffer: &mut Buffer<T>, want: usize, look: Look) {
         let before = buffer.items.len();
         if reader.left.load(Ordering::Relaxed) {
             return;
@@ -336,7 +352,8 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
         // somebody else is at.
         let wait = before == 0 && look != Look::Glance;
         if thorough || !self.returned.seems_empty() {
-            self.fetch_lane(&self.returned, reader, buffer, wait);
+            // All of it, so that it is ahead of what is in the lanes.
+            self.fetch_lane(&self.returned, 1, reader, buffer, wait);
         }
         // The last look before a sleep covers the lanes without a sender too:
         // one may be getting its first.
@@ -345,6 +362,9 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
         } else {
             self.lanes_used.load(Ordering::Acquire)
         };
+        // Its part of each lane and no more: the others would have to come to
+        // this reader for the rest.
+        let readers = self.reader_count.load(Ordering::Relaxed).max(1);
         let first = buffer.next_lane;
         for step in 0..used {
             let index = (first + step) % used;
@@ -352,9 +372,9 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
             if !thorough && lane.seems_empty() {
                 continue;
             }
-            self.fetch_lane(lane, reader, buffer, wait);
+            self.fetch_lane(lane, readers, reader, buffer, wait);
             buffer.next_lane = index + 1;
-            if buffer.items.len() >= reader.low {
+            if buffer.items.len() >= want {
                 break;
             }
         }
@@ -364,8 +384,15 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
         }
     }
 
-    /// Moves this reader's share of a lane into its buffer.
-    fn fetch_lane(&self, lane: &Lane<T>, reader: &Reader<T>, buffer: &mut Buffer<T>, wait: bool) {
+    /// Moves one part in `parts` of a lane into the reader's buffer.
+    fn fetch_lane(
+        &self,
+        lane: &Lane<T>,
+        parts: usize,
+        reader: &Reader<T>,
+        buffer: &mut Buffer<T>,
+        wait: bool,
+    ) {
         let room = reader.high.saturating_sub(buffer.items.len());
         if room == 0 {
             return;
@@ -378,30 +405,27 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
                 None => return,
             }
         };
-        let mut spent = VecDeque::new();
         if front.is_empty() {
             let mut back = lane.back.queue.lock();
-            if front.capacity() > KEEP_CAPACITY {
-                spent = std::mem::take(&mut *front);
-            }
             std::mem::swap(&mut *front, &mut back.items);
+            // See `seems_empty`.
+            lane.front.len.store(front.len(), Ordering::Release);
             lane.back.len.store(0, Ordering::Release);
         }
         let waiting = front.len();
         if waiting == 0 {
             return;
         }
-        // Its part and no more: the others would have to come to this reader
-        // for the rest.
-        let readers = self.reader_count.load(Ordering::Relaxed).max(1);
-        let share = waiting.div_ceil(readers).min(room);
-        if share == waiting && buffer.items.is_empty() && front.capacity() <= KEEP_CAPACITY {
+        let share = waiting.div_ceil(parts).min(room);
+        if share == waiting && buffer.items.is_empty() && front.capacity() <= keep_capacity::<T>() {
             std::mem::swap(&mut *front, &mut buffer.items);
         } else {
             buffer.items.extend(front.drain(..share));
         }
         let left = waiting - share;
         lane.front.len.store(left, Ordering::Release);
+        let spent = (left == 0 && front.capacity() > keep_capacity::<T>())
+            .then(|| std::mem::take(&mut *front));
         drop(front);
         drop(spent);
     }
@@ -460,11 +484,15 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
             }
             buffer.items.extend(loot);
             reader.len.store(buffer.items.len(), Ordering::Release);
-            let wake = buffer.items.len() > 1 && self.parking.has_idle();
+            // Whoever fell asleep while the loot was in neither buffer has not
+            // seen it: one wake for each item, less the one taken here.
+            let wakes = if self.parking.has_idle() {
+                buffer.items.len() - 1
+            } else {
+                0
+            };
             let taken = self.take_from(reader, buffer, max, out, Look::Glance);
-            if wake {
-                self.parking.wake_one();
-            }
+            self.wake_for(wakes);
             // Another thread that shares this reader may have been quicker.
             if taken.is_ok() {
                 return taken;
@@ -505,6 +533,23 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
         deadline: Option<Instant>,
         out: &mut impl FnMut(T),
     ) -> Result<usize, Nothing> {
+        let mut woken = false;
+        let taken = self.wait_and_take(reader, max, deadline, &mut woken, out);
+        if woken && taken.is_err() {
+            self.parking.wake_one();
+        }
+        taken
+    }
+
+    /// Sets `woken` to whether its last sleep ended with a wake.
+    fn wait_and_take(
+        &self,
+        reader: &Reader<T>,
+        max: usize,
+        deadline: Option<Instant>,
+        woken: &mut bool,
+        out: &mut impl FnMut(T),
+    ) -> Result<usize, Nothing> {
         loop {
             for round in 0..SPINS + YIELDS {
                 if self.looks_ready(reader) || self.state() != RUNNING {
@@ -535,7 +580,7 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
                 matches!(self.state(), CANCELLED | NO_MORE_WORK)
                     || reader.left.load(Ordering::Acquire)
             };
-            self.parking.sleep(ended, deadline);
+            *woken = self.parking.sleep(ended, deadline);
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return self.try_take(reader, max, out);
             }
@@ -600,7 +645,21 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
             back.sealed = true;
             sent += back.sent;
         }
+        // The report comes before that of the end, which can come as soon as
+        // the number is known. The rest is done even if the report panics:
+        // the readers would wait for ever.
+        struct Rest<'a, T: Send + 'static, S: StatusSink>(&'a Core<T, S>, u64);
+        impl<T: Send + 'static, S: StatusSink> Drop for Rest<'_, T, S> {
+            fn drop(&mut self) {
+                self.0.all_sent(self.1);
+            }
+        }
+        let _rest = Rest(self, sent);
         self.status.graceful_shutdown_started();
+    }
+
+    /// No more than these `sent` items can come.
+    fn all_sent(&self, sent: u64) {
         let present = {
             let mut readers = self.readers.lock();
             readers.sent_in_total = Some(sent);
@@ -635,8 +694,8 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
                 return;
             }
         }
-        self.status.no_more_work();
         self.parking.wake_all();
+        self.status.no_more_work();
     }
 
     pub(crate) fn cancel(&self) {
@@ -646,20 +705,40 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
                 return;
             }
         }
+        // Dropping an item runs the user's code, which may panic: it comes
+        // last, when the feeder is done with everything else.
+        let mut dropped = Vec::with_capacity(2 * self.lanes.len() + 2);
         for lane in self.lanes.iter().chain([&self.returned]) {
             let mut front = lane.front.queue.lock();
             let mut back = lane.back.queue.lock();
             back.sealed = true;
-            let dropped = (std::mem::take(&mut *front), std::mem::take(&mut back.items));
+            dropped.push(std::mem::take(&mut *front));
+            dropped.push(std::mem::take(&mut back.items));
             lane.front.len.store(0, Ordering::Release);
             lane.back.len.store(0, Ordering::Release);
-            drop(back);
-            drop(front);
-            // Outside the lock: dropping an item runs the user's code.
-            drop(dropped);
         }
-        self.status.cancelled();
         self.parking.wake_all();
+        self.status.cancelled();
+        drop(dropped);
+    }
+
+    /// How many items wait, the ones readers have fetched included.
+    pub(crate) fn len(&self) -> usize {
+        let in_lanes: usize = self
+            .lanes
+            .iter()
+            .chain([&self.returned])
+            .map(|lane| {
+                lane.back.len.load(Ordering::Acquire) + lane.front.len.load(Ordering::Acquire)
+            })
+            .sum();
+        let readers = self.readers.lock();
+        let fetched: usize = readers
+            .present
+            .iter()
+            .map(|reader| reader.len.load(Ordering::Acquire))
+            .sum();
+        in_lanes + fetched
     }
 
     #[cfg(all(test, not(loom)))]

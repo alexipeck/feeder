@@ -10,8 +10,10 @@
 //! The two critical sections on a lock are ordered. Either the reader's comes
 //! second, and it finds the item, or the writer's does, and it then sees the
 //! reader counted. It follows that while a reader sleeps, every item that is
-//! waiting has brought a wake of its own. So a send needs no fence and no write to anything that
-//! other senders write, as long as nobody sleeps.
+//! waiting has brought a wake of its own. A reader that was woken and leaves
+//! without an item, because it was cancelled or its time was up, passes the
+//! wake on. So a send needs no fence and no write to anything that other
+//! senders write, as long as nobody sleeps.
 
 use crate::sync::{AtomicUsize, Condvar, Mutex, Ordering};
 use crossbeam_utils::CachePadded;
@@ -79,8 +81,11 @@ impl Parking {
         self.unregister(&mut self.state.lock());
     }
 
-    /// Sleeps until woken, until `ended` or until `deadline`.
-    pub(crate) fn sleep(&self, ended: impl Fn() -> bool, deadline: Option<Instant>) {
+    /// Sleeps until woken, until `ended` or until `deadline`. Returns whether
+    /// it was woken: then an item may be waiting that nobody else was told of,
+    /// and a caller that leaves without one has to pass the wake on.
+    #[must_use]
+    pub(crate) fn sleep(&self, ended: impl Fn() -> bool, deadline: Option<Instant>) -> bool {
         let mut state = self.state.lock();
         loop {
             // First, so that a wake that comes with the deadline is not left
@@ -88,7 +93,7 @@ impl Parking {
             if state.wakes > 0 {
                 state.wakes -= 1;
                 state.registered -= 1;
-                return;
+                return true;
             }
             if ended() {
                 break;
@@ -104,6 +109,7 @@ impl Parking {
             }
         }
         self.unregister(&mut state);
+        false
     }
 
     fn unregister(&self, state: &mut State) {

@@ -261,17 +261,32 @@ impl<T: Send + 'static, S: StatusSink> Feeder<T, S> {
             self.check_open()?;
             return Err(AccessError::NoMoreWork);
         };
-        core.status.receiver_registered(id);
-        Ok(FeederRx {
+        // Made first: if the report panics, the reader leaves again.
+        let rx = FeederRx {
             core: Arc::clone(core),
             reader,
             lagging: AtomicBool::new(false),
-        })
+        };
+        core.status.receiver_registered(id);
+        Ok(rx)
+    }
+
+    /// About how many items wait to be handed out, those that readers have
+    /// fetched included. An item that moves meanwhile can be missed or counted
+    /// twice.
+    pub fn len(&self) -> usize {
+        self.source.core.len()
+    }
+
+    /// Whether [`Feeder::len`] is 0.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Refuses sends from now on. What was sent before is still handed out,
     /// and then the readers are told [`GetError::NoMoreWork`]. Does not wait
-    /// for that.
+    /// for that. With items left and no reader, the feeder ends once a new
+    /// reader has taken them.
     pub fn graceful_shutdown(&self) {
         self.source.core.graceful_shutdown();
     }
@@ -399,8 +414,9 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
         }
     }
 
-    /// Waits for an item, and returns it with as many more as are there, up to
-    /// `max` and to the reader's high water mark.
+    /// Waits for an item, and returns it with more if there are more: up to
+    /// `max` and to the reader's high water mark, and of what waits in the
+    /// lanes no more than this reader's share.
     pub fn get(&self, max: NonZeroUsize) -> Result<Vec<T>, GetError> {
         let mut items = Vec::new();
         self.get_into(&mut items, max)?;
@@ -422,8 +438,8 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
         }
     }
 
-    /// Up to `max` items, and to the reader's high water mark, without
-    /// waiting.
+    /// Like [`FeederRx::get`] without waiting. It can miss an item that
+    /// another reader is just taking over from a third.
     pub fn try_get(&self, max: NonZeroUsize) -> TryGet<T> {
         let mut items = Vec::new();
         let taken = self
@@ -458,6 +474,12 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
             (Err(Nothing::NoMoreWork), _) => TryGetOne::NoMoreWork,
             _ => TryGetOne::Empty,
         }
+    }
+
+    /// The items as they come, waiting for each, until the feeder has ended or
+    /// this reader has left.
+    pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
+        std::iter::from_fn(|| self.get_one().ok())
     }
 
     /// Makes this reader leave, as if it was dropped: what it holds goes to
@@ -506,6 +528,38 @@ fn ended(nothing: Result<usize, Nothing>) -> GetError {
 impl<T: Send + 'static, S: StatusSink> Drop for FeederRx<T, S> {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+impl<T> fmt::Debug for FeederBuilder<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FeederBuilder")
+            .field("lanes", &self.lanes)
+            .finish()
+    }
+}
+
+impl<T: Send + 'static, S: StatusSink> fmt::Debug for Feeder<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Feeder")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Send + 'static, S: StatusSink> fmt::Debug for FeederTx<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FeederTx")
+            .field("lane", &self.lane)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Send + 'static, S: StatusSink> fmt::Debug for FeederRx<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FeederRx")
+            .field("id", &self.id())
+            .finish_non_exhaustive()
     }
 }
 
