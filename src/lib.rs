@@ -488,6 +488,10 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
         let _ = handle.data_tx.lock().unwrap().take();
     }
 
+    /// Called only once the lifecycle has left `SHUTTING_DOWN`. It gives up
+    /// requests while it holds the registry's lock, and in `SHUTTING_DOWN`
+    /// that could come back to `request_for_recovered`, which takes the same
+    /// lock.
     fn mark_all_receivers_closing(&self) {
         let mut registry = self.registry.lock().unwrap();
         for handle in registry.values() {
