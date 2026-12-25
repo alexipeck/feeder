@@ -6,6 +6,7 @@
 use feeder::{Feeder, FeederRx, TryGetOne};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
 fn nz(n: usize) -> NonZeroUsize {
@@ -95,4 +96,51 @@ fn many_readers_share_the_last_items() {
 fn items_of_a_reader_that_leaves_go_to_the_others() {
     shut_down_often(1, 2, 100, Some(3));
     shut_down_often(4, 4, 300, Some(3));
+}
+
+/// Two of three readers leave at the same moment while the shutdown is on.
+/// What one hands back may be asked for on behalf of the other, which is
+/// leaving too; the third still gets it.
+fn two_readers_leave_together(threads: usize) {
+    let until = Instant::now() + Duration::from_secs(8);
+    let one_run = || {
+        let feeder = Feeder::<u32>::builder().scheduler_threads(nz(threads)).build();
+        let first = feeder.rx(nz(1), nz(2)).unwrap();
+        let second = feeder.rx(nz(1), nz(2)).unwrap();
+        let stays = feeder.rx(nz(1), nz(2)).unwrap();
+        let tx = feeder.tx().unwrap();
+        for i in 0..2 {
+            tx.send(i).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        feeder.graceful_shutdown();
+        std::thread::sleep(Duration::from_millis(1));
+        let together = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for leaves in [first, second] {
+                let together = &together;
+                scope.spawn(move || {
+                    together.wait();
+                    drop(leaves);
+                });
+            }
+        });
+        let taken = read(stays, None);
+        assert_eq!(taken, Some(2), "the reader that stayed took {taken:?} of 2 items");
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..12 {
+            scope.spawn(|| {
+                while Instant::now() < until {
+                    one_run();
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn an_item_outlives_two_readers_leaving_together() {
+    two_readers_leave_together(1);
+    two_readers_leave_together(3);
 }

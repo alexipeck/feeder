@@ -424,6 +424,11 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
         self.scheduler_stats
             .demand_abandoned
             .fetch_add(count as u64, Ordering::Relaxed);
+        // The request given up may be the one made for an item that came
+        // back, on behalf of a reader that has itself left since.
+        if self.recovered_pending.load(Ordering::SeqCst) != 0 {
+            self.request_for_recovered();
+        }
         self.try_complete();
     }
 
@@ -451,7 +456,9 @@ impl<T: Send + 'static, S: StatusSink> Shared<T, S> {
     /// During a graceful shutdown the readers' requests are given up as soon
     /// as nothing is left to hand out, and a reader asks again only when it
     /// takes an item. So an item that comes back from a reader that left
-    /// has to be asked for on behalf of one that is still there.
+    /// has to be asked for on behalf of one that is still there. That one may
+    /// leave in turn before the request is served, so `abandon_demand` asks
+    /// again for as long as an item waits and a reader is left.
     fn request_for_recovered(&self) {
         if lifecycle(self) != SHUTTING_DOWN {
             return;
