@@ -9,8 +9,8 @@
 //! ```
 //!
 //! Lock order: a reader's buffer, then the front of a lane (`returned` is one
-//! too), then its back. Never two buffers, and never two lanes. `readers` and the parking lock
-//! are taken with nothing else held.
+//! too), then its back. Never two buffers, and never two lanes. `readers` and
+//! the parking lock are taken with nothing else held.
 
 use crate::park::Parking;
 use crate::sync::{
