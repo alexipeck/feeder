@@ -20,22 +20,22 @@ mod sync;
 use crate::core::{CANCELLED, Core, NO_MORE_WORK, Nothing, ReaderRef, SHUTTING_DOWN};
 pub use status::{ChannelStatus, NoStatus, StatusEvent, StatusSink};
 
-/// Names a [`Feeder`] handle. Each clone has its own.
+/// Names a [`Flowline`] handle. Each clone has its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FeederId(pub usize);
+pub struct FlowlineId(pub usize);
 
-/// Names a reader. Later readers of a feeder have higher numbers.
+/// Names a reader. Later readers of a flowline have higher numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReceiverId(pub usize);
 
-/// Why a feeder gave out no sender or reader.
+/// Why a flowline gave out no sender or reader.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AccessError {
-    /// The feeder was cancelled.
+    /// The flowline was cancelled.
     #[error("cancelled")]
     Cancelled,
-    /// The feeder was shut down and every item has been handed out.
+    /// The flowline was shut down and every item has been handed out.
     #[error("no more work")]
     NoMoreWork,
     /// The low water mark was not below the high one.
@@ -44,12 +44,12 @@ pub enum AccessError {
 }
 
 /// Why an item was not sent. It holds the item: `T` for
-/// [`FeederTx::send`], `Vec<T>` for [`FeederTx::send_batch`].
+/// [`FlowlineTx::send`], `Vec<T>` for [`FlowlineTx::send_batch`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SendError<T> {
     /// A graceful shutdown has begun.
     IngressSealed(T),
-    /// The feeder was cancelled.
+    /// The flowline was cancelled.
     Cancelled(T),
     /// A graceful shutdown has ended.
     NoMoreWork(T),
@@ -81,9 +81,9 @@ impl<T> fmt::Debug for SendError<T> {
 impl<T> fmt::Display for SendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::IngressSealed(_) => "the feeder is shutting down",
-            Self::Cancelled(_) => "the feeder was cancelled",
-            Self::NoMoreWork(_) => "the feeder has shut down",
+            Self::IngressSealed(_) => "the flowline is shutting down",
+            Self::Cancelled(_) => "the flowline was cancelled",
+            Self::NoMoreWork(_) => "the flowline has shut down",
         })
     }
 }
@@ -93,11 +93,11 @@ impl<T> std::error::Error for SendError<T> {}
 /// Why a reader got nothing, and never will.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum GetError {
-    /// The feeder was cancelled.
+    /// The flowline was cancelled.
     #[error("cancelled")]
     Cancelled,
-    /// The feeder was shut down and every item has been handed out, or this
-    /// reader left ([`FeederRx::cancel`]).
+    /// The flowline was shut down and every item has been handed out, or this
+    /// reader left ([`FlowlineRx::cancel`]).
     #[error("no more work")]
     NoMoreWork,
 }
@@ -116,7 +116,7 @@ pub enum GetTimeoutError {
     NoMoreWork,
 }
 
-/// What [`FeederRx::try_get`] found.
+/// What [`FlowlineRx::try_get`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TryGet<T> {
     /// At least one item.
@@ -132,7 +132,7 @@ pub enum TryGet<T> {
     Cancelled,
 }
 
-/// What [`FeederRx::try_get_one`] found.
+/// What [`FlowlineRx::try_get_one`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TryGetOne<T> {
     /// An item.
@@ -147,13 +147,13 @@ pub enum TryGetOne<T> {
     Cancelled,
 }
 
-/// Settings for a new [`Feeder`]. Made by [`Feeder::builder`].
-pub struct FeederBuilder<T> {
+/// Settings for a new [`Flowline`]. Made by [`Flowline::builder`].
+pub struct FlowlineBuilder<T> {
     lanes: NonZeroUsize,
     _items: PhantomData<fn(T)>,
 }
 
-impl<T: Send + 'static> FeederBuilder<T> {
+impl<T: Send + 'static> FlowlineBuilder<T> {
     /// How many queues the senders are spread over. The default is one for
     /// each thread the machine runs at once.
     ///
@@ -165,29 +165,29 @@ impl<T: Send + 'static> FeederBuilder<T> {
         self
     }
 
-    /// A feeder that reports nothing.
-    pub fn build(self) -> Feeder<T, NoStatus> {
+    /// A flowline that reports nothing.
+    pub fn build(self) -> Flowline<T, NoStatus> {
         self.build_with_sink(NoStatus)
     }
 
-    /// A feeder that reports into the channel returned with it. The channel
+    /// A flowline that reports into the channel returned with it. The channel
     /// has no bound: read it, or drop it.
-    pub fn build_with_status(self) -> (Feeder<T, ChannelStatus>, Receiver<StatusEvent>) {
+    pub fn build_with_status(self) -> (Flowline<T, ChannelStatus>, Receiver<StatusEvent>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         (self.build_with_sink(ChannelStatus::new(tx)), rx)
     }
 
-    /// A feeder that reports to `status`.
-    pub fn build_with_sink<S: StatusSink>(self, status: S) -> Feeder<T, S> {
+    /// A flowline that reports to `status`.
+    pub fn build_with_sink<S: StatusSink>(self, status: S) -> Flowline<T, S> {
         let core = Arc::new(Core::new(self.lanes.get(), status));
-        Feeder {
-            id: FeederId(core.next_id.fetch_add(1, Ordering::Relaxed)),
+        Flowline {
+            id: FlowlineId(core.next_id.fetch_add(1, Ordering::Relaxed)),
             source: Arc::new(Source { core }),
         }
     }
 }
 
-impl<T: Send + 'static> Default for FeederBuilder<T> {
+impl<T: Send + 'static> Default for FlowlineBuilder<T> {
     fn default() -> Self {
         Self {
             lanes: std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
@@ -210,24 +210,24 @@ impl<T: Send + 'static, S: StatusSink> Drop for Source<T, S> {
 
 /// Hands items from many senders to many readers, each item to one reader.
 ///
-/// It makes the senders ([`Feeder::tx`]) and readers ([`Feeder::rx`]) and ends
-/// the feeder. Dropping the last `Feeder` and [`FeederTx`] is a
-/// [`Feeder::graceful_shutdown`].
-pub struct Feeder<T: Send + 'static, S: StatusSink = NoStatus> {
-    id: FeederId,
+/// It makes the senders ([`Flowline::tx`]) and readers ([`Flowline::rx`]) and ends
+/// the flowline. Dropping the last `Flowline` and [`FlowlineTx`] is a
+/// [`Flowline::graceful_shutdown`].
+pub struct Flowline<T: Send + 'static, S: StatusSink = NoStatus> {
+    id: FlowlineId,
     source: Arc<Source<T, S>>,
 }
 
-impl<T: Send + 'static> Feeder<T, NoStatus> {
-    /// Settings for a new feeder.
-    pub fn builder() -> FeederBuilder<T> {
-        FeederBuilder::default()
+impl<T: Send + 'static> Flowline<T, NoStatus> {
+    /// Settings for a new flowline.
+    pub fn builder() -> FlowlineBuilder<T> {
+        FlowlineBuilder::default()
     }
 }
 
-impl<T: Send + 'static, S: StatusSink> Feeder<T, S> {
+impl<T: Send + 'static, S: StatusSink> Flowline<T, S> {
     /// This handle's name.
-    pub fn id(&self) -> FeederId {
+    pub fn id(&self) -> FlowlineId {
         self.id
     }
 
@@ -241,9 +241,9 @@ impl<T: Send + 'static, S: StatusSink> Feeder<T, S> {
 
     /// A new sender. During a graceful shutdown it is given out, and its sends
     /// are refused.
-    pub fn tx(&self) -> Result<FeederTx<T, S>, AccessError> {
+    pub fn tx(&self) -> Result<FlowlineTx<T, S>, AccessError> {
         self.check_open()?;
-        Ok(FeederTx::new(Arc::clone(&self.source)))
+        Ok(FlowlineTx::new(Arc::clone(&self.source)))
     }
 
     /// A new reader. It fetches more items when it holds fewer than `low`, and
@@ -251,7 +251,7 @@ impl<T: Send + 'static, S: StatusSink> Feeder<T, S> {
     ///
     /// A high `high` means fewer trips to the shared queues. Items a busy
     /// reader holds are not stuck: a reader that finds nothing else takes them.
-    pub fn rx(&self, low: NonZeroUsize, high: NonZeroUsize) -> Result<FeederRx<T, S>, AccessError> {
+    pub fn rx(&self, low: NonZeroUsize, high: NonZeroUsize) -> Result<FlowlineRx<T, S>, AccessError> {
         if low >= high {
             return Err(AccessError::InvalidWaterMarks);
         }
@@ -262,7 +262,7 @@ impl<T: Send + 'static, S: StatusSink> Feeder<T, S> {
             return Err(AccessError::NoMoreWork);
         };
         // Made first: if the report panics, the reader leaves again.
-        let rx = FeederRx {
+        let rx = FlowlineRx {
             core: Arc::clone(core),
             reader,
             lagging: AtomicBool::new(false),
@@ -278,52 +278,52 @@ impl<T: Send + 'static, S: StatusSink> Feeder<T, S> {
         self.source.core.len()
     }
 
-    /// Whether [`Feeder::len`] is 0.
+    /// Whether [`Flowline::len`] is 0.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Refuses sends from now on. What was sent before is still handed out,
     /// and then the readers are told [`GetError::NoMoreWork`]. Does not wait
-    /// for that. With items left and no reader, the feeder ends once a new
+    /// for that. With items left and no reader, the flowline ends once a new
     /// reader has taken them.
     pub fn graceful_shutdown(&self) {
         self.source.core.graceful_shutdown();
     }
 
-    /// Ends the feeder now, and drops what no reader has fetched. A reader
+    /// Ends the flowline now, and drops what no reader has fetched. A reader
     /// still hands out what it holds, and then [`GetError::Cancelled`].
     pub fn cancel(&self) {
         self.source.core.cancel();
     }
 }
 
-impl<T: Send + 'static, S: StatusSink> Clone for Feeder<T, S> {
+impl<T: Send + 'static, S: StatusSink> Clone for Flowline<T, S> {
     fn clone(&self) -> Self {
         let id = self.source.core.next_id.fetch_add(1, Ordering::Relaxed);
         Self {
-            id: FeederId(id),
+            id: FlowlineId(id),
             source: Arc::clone(&self.source),
         }
     }
 }
 
-/// Sends items into a [`Feeder`]. Never waits for room: a feeder has no bound.
+/// Sends items into a [`Flowline`]. Never waits for room: a flowline has no bound.
 ///
-/// Give each thread its own clone. Clones are spread over the feeder's lanes,
+/// Give each thread its own clone. Clones are spread over the flowline's lanes,
 /// while threads that share one sender share its lane.
-pub struct FeederTx<T: Send + 'static, S: StatusSink = NoStatus> {
+pub struct FlowlineTx<T: Send + 'static, S: StatusSink = NoStatus> {
     source: Arc<Source<T, S>>,
     lane: usize,
 }
 
-impl<T: Send + 'static, S: StatusSink> FeederTx<T, S> {
+impl<T: Send + 'static, S: StatusSink> FlowlineTx<T, S> {
     fn new(source: Arc<Source<T, S>>) -> Self {
         let lane = source.core.join_lane();
         Self { source, lane }
     }
 
-    /// Sends an item, or gives it back if the feeder has ended.
+    /// Sends an item, or gives it back if the flowline has ended.
     #[inline]
     pub fn send(&self, item: T) -> Result<(), SendError<T>> {
         let core = &self.source.core;
@@ -348,32 +348,32 @@ impl<T: Send + 'static, S: StatusSink> FeederTx<T, S> {
     }
 }
 
-impl<T: Send + 'static, S: StatusSink> Clone for FeederTx<T, S> {
+impl<T: Send + 'static, S: StatusSink> Clone for FlowlineTx<T, S> {
     fn clone(&self) -> Self {
         Self::new(Arc::clone(&self.source))
     }
 }
 
-impl<T: Send + 'static, S: StatusSink> Drop for FeederTx<T, S> {
+impl<T: Send + 'static, S: StatusSink> Drop for FlowlineTx<T, S> {
     fn drop(&mut self) {
         self.source.core.leave_lane(self.lane);
     }
 }
 
-/// Takes items out of a [`Feeder`]. Made by [`Feeder::rx`].
+/// Takes items out of a [`Flowline`]. Made by [`Flowline::rx`].
 ///
 /// Give each thread its own. Threads may share one, but then they wait for
 /// each other's look into its buffer.
 ///
 /// When a reader is dropped, the items it had fetched and not handed out go to
 /// the other readers, ahead of what was sent since.
-pub struct FeederRx<T: Send + 'static, S: StatusSink = NoStatus> {
+pub struct FlowlineRx<T: Send + 'static, S: StatusSink = NoStatus> {
     core: Arc<Core<T, S>>,
     reader: ReaderRef<T>,
     lagging: AtomicBool,
 }
 
-impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
+impl<T: Send + 'static, S: StatusSink> FlowlineRx<T, S> {
     /// This reader's name.
     pub fn id(&self) -> ReceiverId {
         self.reader.id
@@ -423,7 +423,7 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
         Ok(items)
     }
 
-    /// Like [`FeederRx::get`], but adds the items to a vector the caller can
+    /// Like [`FlowlineRx::get`], but adds the items to a vector the caller can
     /// use again and again. Returns how many there were.
     pub fn get_into(&self, items: &mut Vec<T>, max: NonZeroUsize) -> Result<usize, GetError> {
         let taken = self
@@ -438,7 +438,7 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
         }
     }
 
-    /// Like [`FeederRx::get`] without waiting. It can miss an item that
+    /// Like [`FlowlineRx::get`] without waiting. It can miss an item that
     /// another reader is just taking over from a third.
     pub fn try_get(&self, max: NonZeroUsize) -> TryGet<T> {
         let mut items = Vec::new();
@@ -476,7 +476,7 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
         }
     }
 
-    /// The items as they come, waiting for each, until the feeder has ended or
+    /// The items as they come, waiting for each, until the flowline has ended or
     /// this reader has left.
     pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
         std::iter::from_fn(|| self.get_one().ok())
@@ -484,7 +484,7 @@ impl<T: Send + 'static, S: StatusSink> FeederRx<T, S> {
 
     /// Makes this reader leave, as if it was dropped: what it holds goes to
     /// the other readers, and everybody who uses it is told
-    /// [`GetError::NoMoreWork`]. The feeder goes on.
+    /// [`GetError::NoMoreWork`]. The flowline goes on.
     pub fn cancel(&self) {
         if let Some(recovered) = self.core.remove_reader(&self.reader) {
             self.core.status.receiver_dropped(self.reader.id, recovered);
@@ -525,39 +525,39 @@ fn ended(nothing: Result<usize, Nothing>) -> GetError {
     }
 }
 
-impl<T: Send + 'static, S: StatusSink> Drop for FeederRx<T, S> {
+impl<T: Send + 'static, S: StatusSink> Drop for FlowlineRx<T, S> {
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
-impl<T> fmt::Debug for FeederBuilder<T> {
+impl<T> fmt::Debug for FlowlineBuilder<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FeederBuilder")
+        f.debug_struct("FlowlineBuilder")
             .field("lanes", &self.lanes)
             .finish()
     }
 }
 
-impl<T: Send + 'static, S: StatusSink> fmt::Debug for Feeder<T, S> {
+impl<T: Send + 'static, S: StatusSink> fmt::Debug for Flowline<T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Feeder")
+        f.debug_struct("Flowline")
             .field("id", &self.id)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: Send + 'static, S: StatusSink> fmt::Debug for FeederTx<T, S> {
+impl<T: Send + 'static, S: StatusSink> fmt::Debug for FlowlineTx<T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FeederTx")
+        f.debug_struct("FlowlineTx")
             .field("lane", &self.lane)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: Send + 'static, S: StatusSink> fmt::Debug for FeederRx<T, S> {
+impl<T: Send + 'static, S: StatusSink> fmt::Debug for FlowlineRx<T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FeederRx")
+        f.debug_struct("FlowlineRx")
             .field("id", &self.id())
             .finish_non_exhaustive()
     }

@@ -1,8 +1,8 @@
 use crate::ReceiverId;
 use crossbeam_channel::Sender;
 
-/// Reports nothing. The status sink of a feeder made with
-/// [`FeederBuilder::build`](crate::FeederBuilder::build).
+/// Reports nothing. The status sink of a flowline made with
+/// [`FlowlineBuilder::build`](crate::FlowlineBuilder::build).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoStatus;
 
@@ -19,20 +19,20 @@ impl ChannelStatus {
     }
 }
 
-/// Something that happened to a feeder or to one of its readers.
+/// Something that happened to a flowline or to one of its readers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusEvent {
     /// A reader was made.
     ReceiverRegistered { receiver_id: ReceiverId },
     /// A reader left. The `recovered` items it had fetched and not handed out
-    /// go to the other readers, or are dropped if the feeder was cancelled.
+    /// go to the other readers, or are dropped if the flowline was cancelled.
     ReceiverDropped {
         receiver_id: ReceiverId,
         recovered: usize,
     },
     /// Sends are refused from now on; what was sent is still handed out.
     GracefulShutdownStarted,
-    /// The feeder was cancelled.
+    /// The flowline was cancelled.
     Cancelled,
     /// A graceful shutdown has ended: every item has been handed out.
     NoMoreWork,
@@ -47,10 +47,10 @@ pub enum StatusEvent {
     Recovered { receiver_id: ReceiverId },
 }
 
-/// Where a feeder reports what happens to it.
+/// Where a flowline reports what happens to it.
 ///
 /// The methods are called on whichever thread caused the event, with none of
-/// the feeder's locks held. They should not panic: the feeder stays sound, but
+/// the flowline's locks held. They should not panic: the flowline stays sound, but
 /// the panic reaches whoever made the call, and an item that the call was to
 /// return is lost.
 pub trait StatusSink: Clone + Send + Sync + 'static {

@@ -1,4 +1,4 @@
-//! Feeder beside `crossbeam-channel` and `kanal`, all unbounded, in the same
+//! Flowline beside `crossbeam-channel` and `kanal`, all unbounded, in the same
 //! process: nanoseconds per item from the first send to the last item read.
 //!
 //! ```bash
@@ -11,7 +11,7 @@
 //! columns of a row, and not the figures of two runs. Every run checks that
 //! each item came out once.
 
-use feeder::Feeder;
+use flowline::Flowline;
 use std::cell::RefCell;
 use std::hint::black_box;
 use std::num::NonZeroUsize;
@@ -21,16 +21,16 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Queue {
-    Feeder,
+    Flowline,
     /// `send_batch` and `get_into`, 32 items at a time.
-    FeederBatched,
+    FlowlineBatched,
     Crossbeam,
     Kanal,
 }
 
 const QUEUES: [(Queue, &str); 4] = [
-    (Queue::Feeder, "feeder"),
-    (Queue::FeederBatched, "batched"),
+    (Queue::Flowline, "flowline"),
+    (Queue::FlowlineBatched, "batched"),
     (Queue::Crossbeam, "crossbeam"),
     (Queue::Kanal, "kanal"),
 ];
@@ -120,26 +120,26 @@ fn run<S: Send, R: Send>(
 
 fn measure(queue: Queue, case: Case) -> f64 {
     match queue {
-        Queue::Feeder => {
-            let feeder = Feeder::<u64>::builder().build();
+        Queue::Flowline => {
+            let flowline = Flowline::<u64>::builder().build();
             run(
                 case,
-                (0..case.senders).map(|_| feeder.tx().unwrap()).collect(),
+                (0..case.senders).map(|_| flowline.tx().unwrap()).collect(),
                 (0..case.readers)
-                    .map(|_| feeder.rx(nz(16), nz(64)).unwrap())
+                    .map(|_| flowline.rx(nz(16), nz(64)).unwrap())
                     .collect(),
                 |tx, range| range.for_each(|item| tx.send(item).unwrap()),
                 |rx, take| rx.get_one().map(take).is_ok(),
-                || feeder.graceful_shutdown(),
+                || flowline.graceful_shutdown(),
             )
         }
-        Queue::FeederBatched => {
-            let feeder = Feeder::<u64>::builder().build();
+        Queue::FlowlineBatched => {
+            let flowline = Flowline::<u64>::builder().build();
             run(
                 case,
-                (0..case.senders).map(|_| feeder.tx().unwrap()).collect(),
+                (0..case.senders).map(|_| flowline.tx().unwrap()).collect(),
                 (0..case.readers)
-                    .map(|_| (feeder.rx(nz(16), nz(64)).unwrap(), RefCell::new(Vec::new())))
+                    .map(|_| (flowline.rx(nz(16), nz(64)).unwrap(), RefCell::new(Vec::new())))
                     .collect(),
                 |tx, range| {
                     for from in range.clone().step_by(BATCH) {
@@ -153,7 +153,7 @@ fn measure(queue: Queue, case: Case) -> f64 {
                     items.drain(..).for_each(take);
                     more
                 },
-                || feeder.graceful_shutdown(),
+                || flowline.graceful_shutdown(),
             )
         }
         Queue::Crossbeam => {
@@ -198,10 +198,10 @@ fn one_way(queue: Queue) -> f64 {
         })
     }
     match queue {
-        Queue::Feeder | Queue::FeederBatched => {
+        Queue::Flowline | Queue::FlowlineBatched => {
             let (there, back) = (
-                Feeder::<u64>::builder().build(),
-                Feeder::<u64>::builder().build(),
+                Flowline::<u64>::builder().build(),
+                Flowline::<u64>::builder().build(),
             );
             let (tx, echo_rx) = (there.tx().unwrap(), there.rx(nz(1), nz(2)).unwrap());
             let (echo_tx, rx) = (back.tx().unwrap(), back.rx(nz(1), nz(2)).unwrap());

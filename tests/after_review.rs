@@ -1,7 +1,7 @@
 //! Endings with a caller whose code panics, memory after a burst, and looks
 //! that must not say "nothing" beside items.
 
-use feeder::{Feeder, FeederTx, GetTimeoutError, ReceiverId, StatusSink, TryGet, TryGetOne};
+use flowline::{Flowline, FlowlineTx, GetTimeoutError, ReceiverId, StatusSink, TryGet, TryGetOne};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -62,14 +62,14 @@ impl Drop for Rude {
 #[test]
 fn an_item_that_panics_when_dropped_does_not_stop_a_cancel_halfway() {
     let _alone = alone();
-    let feeder = Feeder::<Rude>::builder().lanes(nz(2)).build();
-    let (first, second) = (feeder.tx().unwrap(), feeder.tx().unwrap());
-    let rx = feeder.rx(nz(1), nz(2)).unwrap();
+    let flowline = Flowline::<Rude>::builder().lanes(nz(2)).build();
+    let (first, second) = (flowline.tx().unwrap(), flowline.tx().unwrap());
+    let rx = flowline.rx(nz(1), nz(2)).unwrap();
     // The reader is busy with one it holds; two more wait.
     first.send(Rude(false)).unwrap();
     let held = rx.get_one().unwrap_or_else(|_| panic!("an item was sent"));
     first.send(Rude(true)).unwrap();
-    assert!(panics(|| feeder.cancel()));
+    assert!(panics(|| flowline.cancel()));
     assert!(second.send(Rude(false)).is_err(), "the other lane is open");
     assert!(matches!(rx.try_get_one(), TryGetOne::Cancelled));
     drop(held);
@@ -105,9 +105,9 @@ fn a_report_that_panics_does_not_keep_a_shutdown_from_ending() {
         at_shutdown: true,
         at_registering: Arc::default(),
     };
-    let feeder = Feeder::<u32>::builder().build_with_sink(sink);
-    let rx = feeder.rx(nz(1), nz(2)).unwrap();
-    assert!(panics(|| feeder.graceful_shutdown()));
+    let flowline = Flowline::<u32>::builder().build_with_sink(sink);
+    let rx = flowline.rx(nz(1), nz(2)).unwrap();
+    assert!(panics(|| flowline.graceful_shutdown()));
     let end = rx.get_one_timeout(Duration::from_secs(10));
     assert_eq!(end, Err(GetTimeoutError::NoMoreWork));
 }
@@ -119,10 +119,10 @@ fn a_report_that_panics_leaves_no_reader_behind() {
         at_shutdown: false,
         at_registering: Arc::new(AtomicBool::new(true)),
     };
-    let feeder = Feeder::<u32>::builder().lanes(nz(1)).build_with_sink(sink);
-    assert!(panics(|| drop(feeder.rx(nz(1), nz(100)))));
-    let rx = feeder.rx(nz(1), nz(100)).unwrap();
-    feeder.tx().unwrap().send_batch((0..100).collect()).unwrap();
+    let flowline = Flowline::<u32>::builder().lanes(nz(1)).build_with_sink(sink);
+    assert!(panics(|| drop(flowline.rx(nz(1), nz(100)))));
+    let rx = flowline.rx(nz(1), nz(100)).unwrap();
+    flowline.tx().unwrap().send_batch((0..100).collect()).unwrap();
     // A reader nobody has would be left its half.
     assert_eq!(rx.try_get(nz(100)), TryGet::Items((0..100).collect()));
 }
@@ -130,9 +130,9 @@ fn a_report_that_panics_leaves_no_reader_behind() {
 #[test]
 fn a_batch_is_made_up_from_several_lanes() {
     let _alone = alone();
-    let feeder = Feeder::<u32>::builder().lanes(nz(2)).build();
-    let (first, second) = (feeder.tx().unwrap(), feeder.tx().unwrap());
-    let rx = feeder.rx(nz(1), nz(100)).unwrap();
+    let flowline = Flowline::<u32>::builder().lanes(nz(2)).build();
+    let (first, second) = (flowline.tx().unwrap(), flowline.tx().unwrap());
+    let rx = flowline.rx(nz(1), nz(100)).unwrap();
     first.send(1).unwrap();
     second.send(2).unwrap();
     assert_eq!(rx.get(nz(100)), Ok(vec![1, 2]));
@@ -141,13 +141,13 @@ fn a_batch_is_made_up_from_several_lanes() {
 #[test]
 fn what_a_reader_gave_back_is_ahead_of_newer_items() {
     let _alone = alone();
-    let feeder = Feeder::<u32>::builder().lanes(nz(1)).build();
-    let tx = feeder.tx().unwrap();
-    let leaves = feeder.rx(nz(1), nz(100)).unwrap();
+    let flowline = Flowline::<u32>::builder().lanes(nz(1)).build();
+    let tx = flowline.tx().unwrap();
+    let leaves = flowline.rx(nz(1), nz(100)).unwrap();
     tx.send_batch((1..=8).collect()).unwrap();
     assert_eq!(leaves.get_one(), Ok(1));
-    let stays = feeder.rx(nz(1), nz(100)).unwrap();
-    let _idle = feeder.rx(nz(1), nz(100)).unwrap();
+    let stays = flowline.rx(nz(1), nz(100)).unwrap();
+    let _idle = flowline.rx(nz(1), nz(100)).unwrap();
     drop(leaves);
     tx.send_batch((9..=16).collect()).unwrap();
     let got: Vec<_> = (0..15).map(|_| stays.get_one().unwrap()).collect();
@@ -157,9 +157,9 @@ fn what_a_reader_gave_back_is_ahead_of_newer_items() {
 #[test]
 fn a_reader_that_never_waits_gives_a_bursts_memory_back() {
     let _alone = alone();
-    let feeder = Feeder::<[u64; 8]>::builder().lanes(nz(2)).build();
-    let rx = feeder.rx(nz(16), nz(64)).unwrap();
-    let tx = feeder.tx().unwrap();
+    let flowline = Flowline::<[u64; 8]>::builder().lanes(nz(2)).build();
+    let rx = flowline.rx(nz(16), nz(64)).unwrap();
+    let tx = flowline.tx().unwrap();
     let before = megabytes();
     (0..200_000).for_each(|_| tx.send([0; 8]).unwrap());
     let burst = megabytes() - before;
@@ -172,9 +172,9 @@ fn a_reader_that_never_waits_gives_a_bursts_memory_back() {
 fn storage_is_kept_by_its_size_and_not_by_its_items() {
     let _alone = alone();
     type Big = [u8; 16_384];
-    let feeder = Feeder::<Big>::builder().lanes(nz(4)).build();
-    let rx = feeder.rx(nz(16), nz(64)).unwrap();
-    let senders: Vec<FeederTx<Big>> = (0..4).map(|_| feeder.tx().unwrap()).collect();
+    let flowline = Flowline::<Big>::builder().lanes(nz(4)).build();
+    let rx = flowline.rx(nz(16), nz(64)).unwrap();
+    let senders: Vec<FlowlineTx<Big>> = (0..4).map(|_| flowline.tx().unwrap()).collect();
     let before = megabytes();
     for _ in 0..2 {
         for tx in &senders {
@@ -184,16 +184,16 @@ fn storage_is_kept_by_its_size_and_not_by_its_items() {
     }
     let after = megabytes() - before;
     // A quarter for each of its nine queues at most.
-    assert!(after < 2.5, "an empty feeder holds {after} MB");
+    assert!(after < 2.5, "an empty flowline holds {after} MB");
 }
 
 #[test]
 fn a_reader_without_a_limit_gives_its_buffer_back() {
     let _alone = alone();
-    let feeder = Feeder::<u64>::builder().lanes(nz(1)).build();
-    let rx = feeder.rx(nz(1), nz(usize::MAX)).unwrap();
+    let flowline = Flowline::<u64>::builder().lanes(nz(1)).build();
+    let rx = flowline.rx(nz(1), nz(usize::MAX)).unwrap();
     let before = megabytes();
-    feeder
+    flowline
         .tx()
         .unwrap()
         .send_batch((0..500_000).collect())
@@ -207,9 +207,9 @@ fn a_reader_without_a_limit_gives_its_buffer_back() {
 #[test]
 fn a_look_does_not_find_nothing_beside_a_thousand_items() {
     let _alone = alone();
-    let feeder = Feeder::<u64>::builder().lanes(nz(1)).build();
-    let tx = feeder.tx().unwrap();
-    let readers: Vec<_> = (0..4).map(|_| feeder.rx(nz(1), nz(2)).unwrap()).collect();
+    let flowline = Flowline::<u64>::builder().lanes(nz(1)).build();
+    let tx = flowline.tx().unwrap();
+    let readers: Vec<_> = (0..4).map(|_| flowline.rx(nz(1), nz(2)).unwrap()).collect();
     for round in 0..300 {
         tx.send_batch((0..1_000).collect()).unwrap();
         let (start, nothing) = (Barrier::new(readers.len()), AtomicUsize::new(0));
@@ -235,15 +235,15 @@ fn a_look_does_not_find_nothing_beside_a_thousand_items() {
 }
 
 #[test]
-fn a_feeder_tells_how_much_waits_and_a_reader_is_an_iterator() {
+fn a_flowline_tells_how_much_waits_and_a_reader_is_an_iterator() {
     let _alone = alone();
-    let feeder = Feeder::<u32>::builder().build();
-    let rx = feeder.rx(nz(2), nz(4)).unwrap();
-    assert!(feeder.is_empty());
-    feeder.tx().unwrap().send_batch((0..10).collect()).unwrap();
+    let flowline = Flowline::<u32>::builder().build();
+    let rx = flowline.rx(nz(2), nz(4)).unwrap();
+    assert!(flowline.is_empty());
+    flowline.tx().unwrap().send_batch((0..10).collect()).unwrap();
     assert_eq!(rx.get_one(), Ok(0));
-    assert_eq!(feeder.len(), 9);
-    feeder.graceful_shutdown();
+    assert_eq!(flowline.len(), 9);
+    flowline.graceful_shutdown();
     let (done, reader) = mpsc::channel();
     thread::spawn(move || done.send(rx.iter().collect::<Vec<_>>()).unwrap());
     let got = reader.recv_timeout(Duration::from_secs(10)).unwrap();

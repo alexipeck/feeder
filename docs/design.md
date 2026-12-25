@@ -1,4 +1,4 @@
-# How Feeder works
+# How Flowline works
 
 ```text
 sender ─► lane ─┐               ┌─► buffer ─► reader
@@ -10,7 +10,7 @@ sender ─► lane ─┘               └─► buffer ─► reader
 
 ## Why there are no scheduler threads
 
-Up to 0.1, readers asked scheduler threads for items, and those moved every item from one channel to another. Each item crossed two channels and woke up to two threads on its way, and about a dozen counters shared by all threads kept track of who had asked for how much. One item took several hundred nanoseconds, and an item sent into an idle feeder 23 µs.
+Up to 0.1, when this crate was called Feeder, readers asked scheduler threads for items, and those moved every item from one channel to another. Each item crossed two channels and woke up to two threads on its way, and about a dozen counters shared by all threads kept track of who had asked for how much. One item took several hundred nanoseconds, and an item sent into an idle flowline 23 µs.
 
 Now the readers fetch for themselves. An item is written into a lane, moved once with many others into a reader's buffer, and handed out.
 
@@ -50,11 +50,11 @@ RUSTFLAGS="--cfg loom" cargo test --release --lib --target-dir target/loom
 
 ## Figures
 
-Nanoseconds per item, from `cargo run --release --example compare -- 60`. `batched` is Feeder with `send_batch` and `get_into`, 32 items at a time. Compare the columns of a row; two runs differ by more.
+Nanoseconds per item, from `cargo run --release --example compare -- 60`. `batched` is Flowline with `send_batch` and `get_into`, 32 items at a time. Compare the columns of a row; two runs differ by more.
 
 A laptop with an Intel processor and Linux, in ordinary use, with about twice as many busy threads as cores:
 
-| Senders × readers | Work per item | feeder | batched | crossbeam | kanal |
+| Senders × readers | Work per item | flowline | batched | crossbeam | kanal |
 |---|---|---|---|---|---|
 | 1 × 1 | none | 38.8 | 10.8 | 47.1 | 30.9 |
 | 4 × 1 | none | 36.4 | 10.3 | 39.0 | 32.4 |
@@ -68,7 +68,7 @@ A laptop with an Intel processor and Linux, in ordinary use, with about twice as
 
 A Mac with Apple silicon, without work per item, once at lighter load and once with about twice as many busy threads as cores:
 
-| Senders × readers | | feeder | batched | crossbeam | kanal |
+| Senders × readers | | flowline | batched | crossbeam | kanal |
 |---|---|---|---|---|---|
 | 1 × 1 | lighter load | 9.4 | 5.6 | 10.5 | 16.0 |
 | 4 × 4 | lighter load | 3.9 | 3.7 | 12.2 | 24.0 |
@@ -79,6 +79,6 @@ A Mac with Apple silicon, without work per item, once at lighter load and once w
 
 What they say:
 
-- With several senders and readers, Feeder is the fastest of the three where the cores are free. With one of either it is about level with crossbeam, and one sender with four readers can be slower. With work of 2 µs or more per item, the queues are close together.
+- With several senders and readers, Flowline is the fastest of the three where the cores are free. With one of either it is about level with crossbeam, and one sender with four readers can be slower. With work of 2 µs or more per item, the queues are close together.
 - On a machine with more busy threads than cores it can be slower than crossbeam: it uses locks, and a thread may lose its core while it holds one. Batches help.
-- Handing single items back and forth takes about twice as long as with crossbeam. Feeder is made for many items, not for replies.
+- Handing single items back and forth takes about twice as long as with crossbeam. Flowline is made for many items, not for replies.

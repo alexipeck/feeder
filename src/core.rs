@@ -212,7 +212,7 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
         self.lanes[lane].senders.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Gives the item back if the feeder takes no more.
+    /// Gives the item back if the flowline takes no more.
     #[inline]
     pub(crate) fn send(&self, lane: usize, item: T) -> Result<(), T> {
         let mut item = Some(item);
@@ -253,7 +253,7 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
 
     // ---- Reading ----
 
-    /// `None` if the feeder has ended.
+    /// `None` if the flowline has ended.
     pub(crate) fn add_reader(
         &self,
         id: ReceiverId,
@@ -706,7 +706,7 @@ impl<T: Send + 'static, S: StatusSink> Core<T, S> {
             }
         }
         // Dropping an item runs the user's code, which may panic: it comes
-        // last, when the feeder is done with everything else.
+        // last, when the flowline is done with everything else.
         let mut dropped = Vec::with_capacity(2 * self.lanes.len() + 2);
         for lane in self.lanes.iter().chain([&self.returned]) {
             let mut front = lane.front.queue.lock();

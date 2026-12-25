@@ -1,9 +1,9 @@
 //! A graceful shutdown ends, and hands out every item, whatever moment it
 //! falls on. The moments that went wrong are a few instructions wide, so
-//! each case shuts down as many feeders as it can for a few seconds, on more
+//! each case shuts down as many flowlines as it can for a few seconds, on more
 //! threads than there are cores.
 
-use feeder::{Feeder, FeederRx, TryGetOne};
+use flowline::{Flowline, FlowlineRx, TryGetOne};
 use std::num::NonZeroUsize;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,10 +13,10 @@ fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
 
-/// Reads until the feeder says that nothing more comes, or until `leave_after`
+/// Reads until the flowline says that nothing more comes, or until `leave_after`
 /// items, and then drops the reader with whatever it was handed. Returns the
 /// items it took, or `None` if the end never came.
-fn read(rx: FeederRx<u32>, leave_after: Option<u32>) -> Option<u32> {
+fn read(rx: FlowlineRx<u32>, leave_after: Option<u32>) -> Option<u32> {
     let mut taken = 0;
     let mut last = Instant::now();
     loop {
@@ -43,22 +43,22 @@ fn shut_down_often(lanes: usize, readers: usize, items: u32, leave_after: Option
     let runs = AtomicUsize::new(0);
     let until = Instant::now() + Duration::from_secs(4);
     let one_run = || {
-        let feeder = Feeder::<u32>::builder().lanes(nz(lanes)).build();
+        let flowline = Flowline::<u32>::builder().lanes(nz(lanes)).build();
         let readers: Vec<_> = (0..readers)
             .map(|k| {
-                let rx = feeder.rx(nz(8), nz(64)).unwrap();
+                let rx = flowline.rx(nz(8), nz(64)).unwrap();
                 let leave_after = leave_after.filter(|_| k == 0);
                 std::thread::spawn(move || read(rx, leave_after))
             })
             .collect();
-        let tx = feeder.tx().unwrap();
+        let tx = flowline.tx().unwrap();
         for i in 0..items {
             tx.send(i).unwrap();
             if i % 7 == 0 {
                 std::thread::yield_now();
             }
         }
-        feeder.graceful_shutdown();
+        flowline.graceful_shutdown();
         let taken: Vec<_> = readers
             .into_iter()
             .map(|reader| reader.join().unwrap())
@@ -114,16 +114,16 @@ fn items_of_a_reader_that_leaves_go_to_the_others() {
 fn two_readers_leave_together(lanes: usize) {
     let until = Instant::now() + Duration::from_secs(8);
     let one_run = || {
-        let feeder = Feeder::<u32>::builder().lanes(nz(lanes)).build();
-        let first = feeder.rx(nz(1), nz(2)).unwrap();
-        let second = feeder.rx(nz(1), nz(2)).unwrap();
-        let stays = feeder.rx(nz(1), nz(2)).unwrap();
-        let tx = feeder.tx().unwrap();
+        let flowline = Flowline::<u32>::builder().lanes(nz(lanes)).build();
+        let first = flowline.rx(nz(1), nz(2)).unwrap();
+        let second = flowline.rx(nz(1), nz(2)).unwrap();
+        let stays = flowline.rx(nz(1), nz(2)).unwrap();
+        let tx = flowline.tx().unwrap();
         for i in 0..2 {
             tx.send(i).unwrap();
         }
         std::thread::sleep(Duration::from_millis(3));
-        feeder.graceful_shutdown();
+        flowline.graceful_shutdown();
         std::thread::sleep(Duration::from_millis(1));
         let together = Barrier::new(2);
         std::thread::scope(|scope| {
