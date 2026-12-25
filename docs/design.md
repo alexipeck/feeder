@@ -52,19 +52,19 @@ RUSTFLAGS="--cfg loom" cargo test --release --lib --target-dir target/loom
 
 Nanoseconds per item, from `cargo run --release --example compare -- 60`. `batched` is Feeder with `send_batch` and `get_into`, 32 items at a time. Compare the columns of a row; two runs differ by more.
 
-A laptop with an Intel processor and Linux, in ordinary use:
+A laptop with an Intel processor and Linux, in ordinary use, with about twice as many busy threads as cores:
 
 | Senders × readers | Work per item | feeder | batched | crossbeam | kanal |
 |---|---|---|---|---|---|
-| 1 × 1 | none | 28.4 | 7.6 | 35.2 | 24.6 |
-| 4 × 1 | none | 22.8 | 6.6 | 36.2 | 25.6 |
-| 1 × 4 | none | 30.5 | 7.5 | 36.8 | 51.3 |
-| 4 × 4 | none | 7.7 | 3.9 | 31.9 | 48.8 |
-| 10 × 10 | none | 6.5 | 4.6 | 41.6 | 76.8 |
-| 1 × 4 | 300 ns | 102.8 | 97.9 | 181.3 | 205.2 |
-| 10 × 10 | 300 ns | 49.0 | 64.2 | 168.4 | 256.3 |
-| 10 × 10 | 2,000 ns | 215.7 | 213.5 | 245.8 | 352.6 |
-| One item there and back, one way | none | 320.8 | 320.1 | 187.7 | 315.1 |
+| 1 × 1 | none | 38.8 | 10.8 | 47.1 | 30.9 |
+| 4 × 1 | none | 36.4 | 10.3 | 39.0 | 32.4 |
+| 1 × 4 | none | 82.0 | 10.9 | 49.9 | 57.3 |
+| 4 × 4 | none | 15.5 | 6.2 | 39.4 | 43.8 |
+| 10 × 10 | none | 13.4 | 4.6 | 40.7 | 67.5 |
+| 1 × 4 | 300 ns | 95.6 | 92.3 | 152.9 | 183.5 |
+| 10 × 10 | 300 ns | 55.8 | 49.8 | 162.4 | 292.9 |
+| 10 × 10 | 2,000 ns | 259.7 | 260.8 | 315.7 | 411.9 |
+| One item there and back, one way | none | 343.3 | 344.2 | 189.9 | 313.4 |
 
 A Mac with Apple silicon, without work per item, once at lighter load and once with about twice as many busy threads as cores:
 
@@ -79,6 +79,6 @@ A Mac with Apple silicon, without work per item, once at lighter load and once w
 
 What they say:
 
-- With several senders and readers, Feeder is the fastest of the three where the cores are free. With work of 2 µs or more per item, the queues are close together.
+- With several senders and readers, Feeder is the fastest of the three where the cores are free. With one of either it is about level with crossbeam, and one sender with four readers can be slower. With work of 2 µs or more per item, the queues are close together.
 - On a machine with more busy threads than cores it can be slower than crossbeam: it uses locks, and a thread may lose its core while it holds one. Batches help.
 - Handing single items back and forth takes about twice as long as with crossbeam. Feeder is made for many items, not for replies.
