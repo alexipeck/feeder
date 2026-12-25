@@ -13,7 +13,6 @@ use thiserror::Error;
 
 mod core;
 mod park;
-#[allow(missing_docs)] // The fields of the events say what they are.
 mod status;
 mod sync;
 

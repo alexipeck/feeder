@@ -2,10 +2,14 @@
 name = "flowline"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.95"  # the oldest toolchain CI checks; older may work
+description = "An unbounded queue that shares work out among threads: many senders, many readers, each item to one reader"
+repository = "https://github.com/alexipeck/flowline"
+readme = "README.md"
+keywords = ["queue", "mpmc", "channel", "concurrency", "work-stealing"]
+categories = ["concurrency"]
 license = "MIT OR Apache-2.0"
-
-[features]
-default = []
+include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
 [dependencies]
 crossbeam-channel = "0.5"

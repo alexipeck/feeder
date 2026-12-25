@@ -21,13 +21,19 @@ impl ChannelStatus {
 
 /// Something that happened to a flowline or to one of its readers.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StatusEvent {
     /// A reader was made.
-    ReceiverRegistered { receiver_id: ReceiverId },
+    ReceiverRegistered {
+        /// Which reader.
+        receiver_id: ReceiverId,
+    },
     /// A reader left. The `recovered` items it had fetched and not handed out
     /// go to the other readers, or are dropped if the flowline was cancelled.
     ReceiverDropped {
+        /// Which reader.
         receiver_id: ReceiverId,
+        /// How many items it gave back.
         recovered: usize,
     },
     /// Sends are refused from now on; what was sent is still handed out.
@@ -39,12 +45,18 @@ pub enum StatusEvent {
     /// A reader asked for `requested` items and got fewer. Reported once,
     /// until a [`StatusEvent::Recovered`].
     Lagging {
+        /// Which reader.
         receiver_id: ReceiverId,
+        /// How many items it asked for.
         requested: usize,
+        /// How many it got.
         received: usize,
     },
     /// A reader that was lagging got as many items as it asked for.
-    Recovered { receiver_id: ReceiverId },
+    Recovered {
+        /// Which reader.
+        receiver_id: ReceiverId,
+    },
 }
 
 /// Where a flowline reports what happens to it.

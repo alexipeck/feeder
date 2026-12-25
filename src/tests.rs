@@ -331,18 +331,12 @@ fn tuned_water_concurrent_consumers_during_shutdown_completes() {
             std::thread::spawn(move || {
                 let mut local = 0usize;
                 if i == 0 {
-                    loop {
-                        match rx.get(get_max) {
-                            Ok(batch) => local += batch.len(),
-                            Err(_) => break,
-                        }
+                    while let Ok(batch) = rx.get(get_max) {
+                        local += batch.len();
                     }
                 } else {
-                    loop {
-                        match rx.get_one() {
-                            Ok(_) => local += 1,
-                            Err(_) => break,
-                        }
+                    while rx.get_one().is_ok() {
+                        local += 1;
                     }
                 }
                 count.fetch_add(local, Ordering::Relaxed);
@@ -412,22 +406,14 @@ fn many_receivers_tuned_water_graceful_shutdown_completes() {
         consumers.push(std::thread::spawn(move || {
             let mut sum = 0u64;
             if i == 0 {
-                loop {
-                    match rx.get(get_max) {
-                        Ok(batch) => {
-                            for v in batch {
-                                sum += v;
-                            }
-                        }
-                        Err(_) => break,
+                while let Ok(batch) = rx.get(get_max) {
+                    for v in batch {
+                        sum += v;
                     }
                 }
             } else {
-                loop {
-                    match rx.get_one() {
-                        Ok(v) => sum += v,
-                        Err(_) => break,
-                    }
+                while let Ok(v) = rx.get_one() {
+                    sum += v;
                 }
             }
             sum

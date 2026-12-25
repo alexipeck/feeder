@@ -152,6 +152,7 @@ pub(crate) type ReaderRef<T> = Arc<CachePadded<Reader<T>>>;
 
 /// How hard to look for items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // "Look" is a step of its own.
 enum Look {
     /// Pass by whatever somebody else is at. For a caller that looks again.
     Glance,
